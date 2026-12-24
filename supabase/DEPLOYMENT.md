@@ -1,0 +1,49 @@
+# Supabase migration deployment
+
+## Migration audit
+
+Apply migrations by their 14-digit timestamp, in ascending order. The deployment state below reflects project records available on 2026-12-16; confirm the live `supabase_migrations.schema_migrations` ledger before deployment.
+
+| Version / file | Objects and changes | Depends on | Idempotency and destructive effects | Known deployment state |
+|---|---|---|---|---|
+| `20261210000000_initial_schema.sql` | Enables `uuid-ossp`. Creates `sources(id, name, source_type, source_url, enabled, last_fetched_at, status, created_at)`, `events(id, source_type, event_type, title, description, raw_data, normalized_data, source_url, transaction_signature, slot, program_id, block_time, verification_status, created_at)`, `summaries(id, event_id, best_friend, hard_data, eli5, headline, structured_output, model_name, created_at)`, and `ingestion_runs(id, started_at, completed_at, status, events_processed, articles_processed, errors)`. Adds named primary keys, `sources_source_url_key`, `events_transaction_signature_key`, and `summaries_event_id_fkey`; indexes `idx_events_source_type`, `idx_events_event_type`, `idx_events_created_at`, `idx_summaries_event_id`, `idx_sources_enabled`, and partial `idx_events_signature`. | None. | Tables and indexes use `IF NOT EXISTS`; reruns do not recreate existing objects or reconcile missing inline constraints on pre-existing tables. No data deletion. `summaries.event_id` has `ON DELETE CASCADE`. | Applied in prior project verification. |
+| `20261211000000_grant_permissions.sql` | Grants `service_role` usage on schema `public` and `SELECT` on `public.events` and `public.summaries`. | `20261210000000`. | Re-runnable grants; no data changes. | Applied sufficiently for legacy reads in prior project verification. |
+| `20261212000000_unified_ingestion.sql` | Adds `events.source_id`, `content_hash`, `relevance_score`, `ai_analysis`, and `duplicate_of` (FK `events_duplicate_of_fkey`, `ON DELETE SET NULL`); adds `ingestion_runs.x_posts_processed` and `duplicates_collapsed`. Adds partial unique indexes `idx_events_source_identity` and `idx_events_content_hash`, and `idx_events_duplicate_of`. Creates `event_correlations(id, correlation_key, headline, summary, relationship, relevant_entities, source_types, evidence, model_name, created_at, updated_at)` and `event_correlation_members(correlation_id, event_id)` with named primary, unique, check, and foreign-key constraints; adds `idx_event_correlations_updated_at` and `idx_event_correlation_members_event_id`. Enables RLS on the two new tables and revokes `anon`/`authenticated` access. Grants service-role `SELECT, INSERT, UPDATE` on events and correlations, `SELECT, INSERT` on summaries and correlation members, and `SELECT, INSERT, UPDATE` on ingestion runs. It adds no RLS policies. | `20261210000000`, `20261211000000`, `uuid-ossp`. | Uses `ADD COLUMN IF NOT EXISTS`, `CREATE ... IF NOT EXISTS`, and repeatable grants. Unique indexes can fail if existing non-null source identities or content hashes are duplicated. No migration-time row deletion. Correlation member FKs cascade deletion; deleting an event sets `duplicate_of` to null and cascades its members. | Applied; prior remote checks found its columns and correlation tables. |
+| `20261213000000_production_ingestion.sql` | Adds `ingestion_runs.duplicates_skipped`, `irrelevant_filtered`, `correlations_created`, `duration_ms`, `provider_errors`, `collection_counts`, and `processing_counts`; adds unique `idx_summaries_event_id_unique`, partial `idx_events_source_url`, and `idx_events_block_time`. Enables RLS on `events`, `summaries`, `ingestion_runs`, and `sources`; grants `service_role` CRUD on these and both correlation tables. | Migrations through `20261212000000`. | Columns, indexes, and grants are guarded/repeatable. The unique summary-event index can fail if duplicate summaries exist. No migration-time data deletion. It grants `DELETE` to `service_role` but does not execute a delete. It creates no RLS policies; service-role access relies on its privileged role. | Unverified; not safe to classify as pending without checking the ledger. |
+| `20261214000000_atomic_persistence.sql` | Creates `ingestion_locks(lock_key, run_id, acquired_at, expires_at)`, primary key, and `idx_ingestion_locks_expires_at`; enables RLS, revokes `anon`/`authenticated` table access and grants service-role CRUD. Creates `try_acquire_ingestion_lock(p_lock_key text) returns text`, `release_ingestion_lock(p_lock_key text) returns void`, and `insert_event_and_summary(p_source_type text, p_source_id text, p_content_hash text, p_event_type text, p_title text, p_description text, p_raw_data jsonb, p_normalized_data jsonb, p_source_url text, p_transaction_signature text, p_slot bigint, p_program_id text, p_block_time timestamptz, p_verification_status text, p_relevance_score numeric, p_ai_analysis jsonb, p_summary jsonb) returns uuid`. All RPCs are `SECURITY DEFINER` with `search_path = public`; execution is restricted to `service_role`. | Migrations through `20261213000000`; event and summary columns from earlier migrations. | Table/index creation and `CREATE OR REPLACE FUNCTION`/grants are repeatable. No destructive migration-time DDL. Lock acquisition deletes expired lock rows and lock release deletes the specified lock row when called; these are function runtime behaviors. | No deployment record found; status unknown. |
+| `20261215000000_atomic_correlations_and_schema_verification.sql` | Creates `persist_correlation(p_correlation_key text, p_headline text, p_summary text, p_relationship text, p_relevant_entities text[], p_source_types text[], p_evidence jsonb, p_model_name text, p_event_ids uuid[], p_canonical_event_id uuid, p_duplicate_event_ids uuid[]) returns jsonb` and zero-argument `verify_solpulse_schema() returns jsonb`. Restricts both RPCs to `service_role`; verifier checks tables, columns, indexes, constraints, RPC signatures/argument names, and execute privileges. Requests PostgREST schema-cache reload. | Migrations through `20261214000000`, including correlation and lock tables. | `CREATE OR REPLACE FUNCTION`, `REVOKE`, and `GRANT` are repeatable. No table/index/column changes or migration-time row deletion. `persist_correlation` upserts correlation rows, inserts members, and sets `events.duplicate_of` for eligible IDs when called. | No deployment record found; the live verifier returned `PGRST202`, so PostgREST cannot currently discover the function. The error alone does not distinguish an unapplied migration from a stale cache. |
+
+No migration contains `DROP TABLE`, `DROP COLUMN`, or `TRUNCATE`. RLS is enabled in the later migrations without adding policies; confirm the intended role access before changing grants or policies.
+
+## Verify the schema-verification RPC
+
+`public.verify_solpulse_schema()` takes no arguments and returns `jsonb`. The verification script calls `supabase.rpc('verify_solpulse_schema')` without arguments. The migration revokes execution from `PUBLIC`, `anon`, and `authenticated`, then grants it to `service_role`, which is the role used by the verifier's service-role key. PostgREST should discover it when `public` is among the project's exposed schemas, as in the standard Supabase configuration.
+
+`PGRST202` means the function is absent from PostgREST's current schema cache; it is not proof by itself that the migration ledger lacks version `20261215000000`. Check the ledger and function existence first. If the migration is applied and the function exists, refresh the cache from SQL Editor:
+
+```sql
+NOTIFY pgrst, 'reload schema';
+```
+
+The migration now sends this notification after creating/granting the RPC.
+
+## Deployment procedure
+
+The repository is not linked to a Supabase project and the Supabase CLI is not installed. Do not treat local files as proof that a version is unapplied.
+
+1. In the intended project's SQL Editor, inspect `supabase_migrations.schema_migrations` and record all applied versions:
+
+   ```sql
+   SELECT version
+   FROM supabase_migrations.schema_migrations
+   ORDER BY version;
+   ```
+
+   If this migration history is unavailable, stop and establish it before applying anything.
+2. The project records available here say versions `20261210000000`, `20261211000000`, and `20261212000000` are applied. Verify those facts against the current ledger. The status of `20261213000000`, `20261214000000`, and `20261215000000` is not established.
+3. Use [`deploy_pending_migrations.sql`](./deploy_pending_migrations.sql) only when all three included versions are confirmed absent and the prerequisite versions are confirmed present. Its transaction preflight aborts if the history is missing, prerequisites are absent, or any bundled version is already recorded. If only a subset is pending, create a reviewed bundle containing only those original migration files and adjust its preflight; never run the full bundle unchanged.
+4. Run the SQL Editor script as one transaction and review any error before retrying. Do not paste individual snippets out of order.
+5. SQL Editor execution does not register migration versions in Supabase's CLI history. Before later CLI-based deployments, link the project and reconcile versions successfully applied through SQL Editor with `supabase migration repair --status applied <version>`; verify the CLI's history afterward. Do not run `supabase db push` until the local and remote migration histories agree.
+6. After applying the pending migrations, run `npm run verify:migrations`. A successful result must report schema verification passed. If it still reports `PGRST202`, re-check the function in PostgreSQL and send the schema reload notification above.
+
+The deployment bundle is preparation only; it has not been run against the live database.
